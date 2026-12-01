@@ -76,12 +76,12 @@ impl PeerConnectionInternal {
         interceptor: Weak<dyn Interceptor + Send + Sync>,
         stats_interceptor: Weak<stats::StatsInterceptor>,
         mut configuration: RTCConfiguration,
+        gatherer: Option<Arc<RTCIceGatherer>>,
     ) -> Result<(Arc<Self>, RTCConfiguration)> {
-        // Create the ice gatherer
-        let ice_gatherer = Arc::new(api.new_ice_gatherer(RTCIceGatherOptions {
-            ice_servers: configuration.get_ice_servers(),
-            ice_gather_policy: configuration.ice_transport_policy,
-        })?);
+        let ice_gatherer = match gatherer {
+            Some(gatherer) => gatherer,
+            None => Arc::new(api.new_peer_ice_gatherer(&configuration)?),
+        };
 
         // Create the ICE transport
         let ice_transport = Arc::new(api.new_ice_transport(Arc::clone(&ice_gatherer)));

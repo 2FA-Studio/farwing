@@ -334,7 +334,21 @@ pub(crate) async fn run(server_url: String, code: Option<String>, name: Option<S
     if let Err(error) = api.set_controllable(false).await {
         tracing::warn!(%error, "could not clear stale self-host admission state");
     }
+    let warmup_cancel = cancel.child_token();
+    let warmup = tokio::spawn({
+        let owner = client.host.clone();
+        let warmup_cancel = warmup_cancel.clone();
+        async move {
+            if let Err(error) = owner.prepare_startup(warmup_cancel.clone()).await
+                && !warmup_cancel.is_cancelled()
+            {
+                tracing::warn!(%error, "self-host startup encoder probe unavailable");
+            }
+        }
+    });
     let result = run_rooms(client.clone(), api.clone(), cancel.clone()).await;
+    warmup_cancel.cancel();
+    let _ = warmup.await;
 
     client.host.set_allowed(false);
     client.host.persist_settings().await;

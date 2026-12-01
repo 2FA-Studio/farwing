@@ -61,6 +61,7 @@ impl Worker {
         transport: crate::features::host::transport::Transport,
         publication: tokio::sync::watch::Sender<Published>,
         pointer: Arc<Mutex<Option<crate::platform::windows::cursor_shape::Snapshot>>>,
+        session_started: Instant,
     ) -> Result<Self> {
         let worker_started = Instant::now();
         let keyframe = Arc::new(AtomicBool::new(true));
@@ -487,6 +488,7 @@ impl Worker {
                         tracing::info!(
                             track = index,
                             elapsed_ms = worker_started.elapsed().as_millis(),
+                            session_ms = session_started.elapsed().as_millis(),
                             "host first video frame submitted"
                         );
                     }

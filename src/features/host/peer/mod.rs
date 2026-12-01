@@ -1,6 +1,6 @@
 //! Controlled desktop connection: session-scoped peer, capture owner and RTP sender.
 use super::{VideoConfig, capture, lock};
-use crate::transport::rtc::ConnectionCore;
+use crate::transport::rtc::{ConnectionCore, EarlyGatherer};
 use anyhow::Result;
 use std::{
     sync::{
@@ -12,7 +12,7 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use webrtc::{
-    api::media_engine::MediaEngine,
+    api::{media_engine::MediaEngine, setting_engine::SettingEngine},
     data_channel::RTCDataChannel,
     ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
     peer_connection::{
@@ -113,15 +113,55 @@ type ReportTarget = tokio::sync::watch::Sender<ReportRoutes>;
 mod upgrade;
 pub(crate) use upgrade::UpdateNotice;
 
+pub(crate) struct IceSetup {
+    settings: SettingEngine,
+    configuration: RTCConfiguration,
+    early: Option<EarlyGatherer>,
+}
+
+impl IceSetup {
+    pub(crate) async fn prepare(
+        ice_servers: Vec<RTCIceServer>,
+        relay: bool,
+        self_hosted: bool,
+        started: std::time::Instant,
+    ) -> Self {
+        let mut settings = ConnectionCore::settings(self_hosted);
+        settings.enable_sender_rtx(true);
+        settings.enable_sender_rsfec(true);
+        settings.set_staged_punch(self_hosted && !relay);
+        let configuration = RTCConfiguration {
+            ice_servers,
+            ice_transport_policy: if relay {
+                RTCIceTransportPolicy::Relay
+            } else {
+                RTCIceTransportPolicy::All
+            },
+            ..Default::default()
+        };
+        let early = if self_hosted && !relay {
+            match EarlyGatherer::start(settings.clone(), &configuration, started).await {
+                Ok(gatherer) => Some(gatherer),
+                Err(error) => {
+                    tracing::warn!(%error, "early ICE gathering unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self { settings, configuration, early }
+    }
+}
+
 impl Peer {
     pub(crate) async fn new(
         screen: Option<capture::Screen>,
         owner: super::SessionLease,
         cancel: CancellationToken,
         displays: Arc<super::displays::Session>,
-        ice_servers: Vec<RTCIceServer>,
-        relay: bool,
-        self_hosted: bool,
+        ice: IceSetup,
+        started: std::time::Instant,
         mut initial: VideoConfig,
         control_screens: bool,
         negotiated: Arc<super::format::Negotiated>,
@@ -386,22 +426,14 @@ impl Peer {
             },
             RTPCodecType::Video,
         )?;
-        let mut settings = ConnectionCore::settings(self_hosted);
-        settings.enable_sender_rtx(true);
-        settings.enable_sender_rsfec(true);
-        let core = ConnectionCore::new(
+        let ice_servers = ice.configuration.ice_servers.clone();
+        let relay = ice.configuration.ice_transport_policy == RTCIceTransportPolicy::Relay;
+        let core = ConnectionCore::new_with_gatherer(
             media,
             registry,
-            settings,
-            RTCConfiguration {
-                ice_servers: ice_servers.clone(),
-                ice_transport_policy: if relay {
-                    RTCIceTransportPolicy::Relay
-                } else {
-                    RTCIceTransportPolicy::All
-                },
-                ..Default::default()
-            },
+            ice.settings,
+            ice.configuration,
+            ice.early,
         )
         .await?;
         let connection = core.connection.clone();
@@ -449,6 +481,7 @@ impl Peer {
             displays,
             deferred,
             entitlements,
+            started,
         )
         .await?;
         let sender = screen_pool.slots[0].sender.clone();
@@ -551,7 +584,7 @@ impl Peer {
         let state_annotation = annotation.clone();
         let state_ports = ports.clone();
         connection.on_peer_connection_state_change(Box::new(move |state| {
-            tracing::info!(?state, "host peer connection state changed");
+            tracing::info!(?state, elapsed_ms = started.elapsed().as_millis(), "host peer connection state changed");
             state_transport.network(state == RTCPeerConnectionState::Connected);
             let was_ready =
                 ready.swap(state == RTCPeerConnectionState::Connected, Ordering::AcqRel);
@@ -598,6 +631,7 @@ impl Peer {
             .ice_transport()
             .on_selected_candidate_pair_change(Box::new(move |pair| {
                 tracing::info!(local_type=?pair.local.typ, remote_type=?pair.remote.typ,
+                    elapsed_ms=started.elapsed().as_millis(),
                     local_relay_protocol=%pair.local.relay_protocol,
                     remote_relay_protocol=%pair.remote.relay_protocol,
                     "host selected transport path");

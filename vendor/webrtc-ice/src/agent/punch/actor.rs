@@ -450,6 +450,7 @@ impl Actor {
         let local = socket.local_addr();
         drop(socket); // Release the OS binding BEFORE posting the promotion.
         if let (Ok(local), Some(coordinator)) = (local, self.coordinator.upgrade()) {
+            log::info!("UU enhanced probe received a reply or reciprocal probe");
             coordinator.promote(local.port(), source);
         }
     }

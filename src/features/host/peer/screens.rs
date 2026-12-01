@@ -99,6 +99,7 @@ pub(crate) struct Slot {
     awaiting_source: bool,
 }
 pub(crate) struct Screens {
+    started: std::time::Instant,
     entitlements: Option<crate::protocol::entitlements::Snapshot>,
     inventory_revision: u64,
     layout_error: Option<String>,
@@ -252,6 +253,7 @@ impl Screens {
         displays: Arc<crate::features::host::displays::Session>,
         deferred: Option<Deferred>,
         entitlements: Option<crate::protocol::entitlements::Snapshot>,
+        started: std::time::Instant,
     ) -> Result<Self> {
         let reports = Arc::new(Reports {
             media_ready: Arc::new(AtomicBool::new(false)),
@@ -307,6 +309,7 @@ impl Screens {
             registered: vec![0],
             reports,
             connection: Arc::downgrade(&connection),
+            started,
             lease,
             cancel,
             connected,
@@ -593,6 +596,7 @@ impl Screens {
             slot.transport.clone(),
             tx,
             self.reports.pointers[index].clone(),
+            self.started,
         )?;
         *lock(&self.reports.publications[index]) = Some(rx.clone());
         let reports = self.reports.clone();

@@ -37,6 +37,7 @@ struct Allocation {
     catalog: Arc<Mutex<NetworkCatalog>>,
     net: Arc<Net>,
     stun_servers: usize,
+    first_response: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -182,11 +183,12 @@ impl Coordinator {
                 .map(|url| (&url.host, url.port))
                 .collect::<HashSet<_>>()
                 .len(),
+            first_response: AtomicBool::new(false),
         });
         *self.latest.lock().expect("punch allocation poisoned") = Some(allocation.clone());
         let weak = Arc::downgrade(self);
         params.owner.spawn(async move {
-            let due = tokio::time::Instant::now() + Duration::from_secs(5);
+            let started = tokio::time::Instant::now();
             let Some(agent) = allocation.agent.upgrade() else {
                 return;
             };
@@ -196,38 +198,70 @@ impl Coordinator {
             else {
                 return;
             };
+            let staged = agent.staged_punch;
+            let mut ready_at = started;
+            if staged {
+                let role_deadline = started + Duration::from_secs(15);
+                while !agent.ice_role_assigned.load(Ordering::Acquire) {
+                    if tokio::time::Instant::now() >= role_deadline
+                        || !allocation.is_current(&agent)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                ready_at = tokio::time::Instant::now();
+            }
             drop(agent);
-            tokio::time::sleep_until(due).await;
-            let Some(coordinator) = weak.upgrade() else {
-                return;
-            };
-            coordinator.analyze(credentials).await;
+            let stages: &[u64] = if staged { &[1500, 5000] } else { &[5000] };
+            for &stage_ms in stages {
+                tokio::time::sleep_until(ready_at + Duration::from_millis(stage_ms)).await;
+                let Some(coordinator) = weak.upgrade() else {
+                    return;
+                };
+                if coordinator.analyze(&allocation, &credentials, stage_ms).await {
+                    return;
+                }
+            }
         });
     }
 
-    async fn analyze(self: &Arc<Self>, snapshot: crate::candidate::IceCredentials) {
-        let Some(allocation) = self
-            .latest
-            .lock()
-            .expect("punch allocation poisoned")
-            .clone()
-        else {
+    pub(super) fn note_response(&self, local: &dyn Candidate, remote: &dyn Candidate) {
+        let latest = self.latest.lock().expect("punch allocation poisoned");
+        let Some(allocation) = latest.as_ref() else {
             return;
         };
+        if allocation.generation == local.generation()
+            && !allocation.first_response.swap(true, Ordering::Relaxed)
+        {
+            log::info!("ICE first validated response generation={} local={} remote={}",
+                allocation.generation, local.candidate_type(), remote.candidate_type());
+        }
+    }
+
+    async fn analyze(
+        self: &Arc<Self>,
+        allocation: &Arc<Allocation>,
+        snapshot: &crate::candidate::IceCredentials,
+        stage_ms: u64,
+    ) -> bool {
         let Some(agent) = allocation.agent.upgrade() else {
-            return;
+            return true;
         };
-        let serial = agent.controller_serial.lock().await;
+        let _serial = agent.controller_serial.lock().await;
+        if !allocation.is_current(&agent) {
+            return true;
+        }
         {
             let current = agent.ufrag_pwd.lock().await;
             if current.local_ufrag != snapshot.username || current.local_pwd != snapshot.password {
-                return;
+                return true;
             }
         }
         // Native role starts as unspecified (20391E +524=2). Do not classify
         // a pre-start Agent as controlled merely because its bool is false.
         if !agent.ice_role_assigned.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let mut local = BTreeMap::<BaseAddress, Vec<LocalCandidate>>::new();
         let mut ports = BTreeMap::<BaseAddress, Arc<LocalPort>>::new();
@@ -291,26 +325,32 @@ impl Coordinator {
         }
         choices.sort_by_key(|choice| choice.0);
         let Some((score, key, l, r)) = choices.first() else {
-            log::debug!("UU NAT analysis skipped: no suitable candidate groups");
-            return;
+            log::info!(
+                "UU NAT candidates pending stage_ms={stage_ms} local_groups={} remote_groups={}",
+                local.len(), remote.len()
+            );
+            return false;
         };
         let direct = agent.agent_conn.get_selected_pair().is_some_and(|pair| {
             pair.local_candidate().candidate_type() != CandidateType::Relay
                 && pair.remote.candidate_type() != CandidateType::Relay
         });
         log::info!(
-            "UU NAT groups: local={:?}/{} remote={:?}/{} score={} direct={direct}",
+            "UU NAT groups: stage_ms={stage_ms} local={:?}/{} remote={:?}/{} score={} direct={direct}",
             l.kind,
             l.candidates.len(),
             r.kind,
             r.candidates.len(),
             score
         );
-        if direct {
-            return;
+        if direct || self.running.load(Ordering::Acquire) {
+            return true;
+        }
+        if stage_ms < 5000 && r.candidates.len() < 2 && r.kind == NatKind::Random {
+            return false;
         }
         let Some(base) = ports.get(*key).cloned() else {
-            return;
+            return false;
         };
         base.set_idle_timeout(Duration::from_millis(1_728_000_000)); // 20E9DC/113386
         *self.target.lock().expect("punch target poisoned") = Some(Target {
@@ -324,9 +364,8 @@ impl Coordinator {
             local_kind: l.kind,
             controlling,
         };
-        drop(serial);
         let Some(owner) = allocation.owner.upgrade() else {
-            return;
+            return true;
         };
         let sender = {
             let mut actor = self.actor.lock().expect("punch actor poisoned");
@@ -343,6 +382,8 @@ impl Coordinator {
         };
         self.running.store(true, Ordering::Release);
         let _ = sender.send(actor::Command::Start(plan));
+        log::info!("UU enhanced probe started stage_ms={stage_ms} generation={}", allocation.generation);
+        true
     }
 
     pub fn stop_if_direct(&self, agent: &AgentInternal) {
@@ -518,5 +559,12 @@ impl Coordinator {
                 log::warn!("UU punch Port promotion failed: {error}");
             }
         });
+    }
+}
+
+impl Allocation {
+    fn is_current(&self, agent: &AgentInternal) -> bool {
+        self.generation == agent.active_credential_generation.load(Ordering::Acquire)
+            && !agent.agent_conn.done.load(Ordering::Acquire)
     }
 }

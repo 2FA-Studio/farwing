@@ -22,6 +22,46 @@ use crate::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use crate::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use crate::Error;
 
+#[tokio::test]
+async fn pregathered_candidates_keep_credentials_and_enter_answer() -> Result<()> {
+    let configuration = RTCConfiguration::default();
+    let mut settings = SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_staged_punch(true);
+    let api = APIBuilder::new().with_setting_engine(settings).build();
+    let gatherer = Arc::new(api.new_peer_ice_gatherer(&configuration)?);
+    let parameters = gatherer.get_local_parameters().await?;
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let ready = completed.clone();
+    gatherer.on_gathering_complete(Box::new(move || {
+        ready.notify_one();
+        Box::pin(async {})
+    }));
+    gatherer.gather().await?;
+    tokio::time::timeout(Duration::from_secs(5), completed.notified())
+        .await
+        .expect("candidate gathering timed out");
+    let candidates = gatherer.get_local_candidates().await?;
+    assert!(!candidates.is_empty());
+
+    let answerer = api
+        .new_peer_connection_with_gatherer(configuration.clone(), gatherer.clone())
+        .await?;
+    let offerer = api.new_peer_connection(configuration).await?;
+    offerer.create_data_channel("test", None).await?;
+    answerer.set_remote_description(offerer.create_offer(None).await?).await?;
+    let answer = answerer.create_answer(None).await?;
+    answerer.set_local_description(answer).await?;
+    let answer = answerer.local_description().await.expect("local answer");
+    assert!(answer.sdp.contains(&format!("a=ice-ufrag:{}", parameters.username_fragment)));
+    assert!(answer.sdp.contains("a=candidate:"));
+    assert!(Arc::ptr_eq(&answerer.internal.ice_gatherer, &gatherer));
+    answerer.close().await?;
+    offerer.close().await?;
+    assert_eq!(gatherer.state(), RTCIceGathererState::Closed);
+    Ok(())
+}
+
 pub(crate) async fn create_vnet_pair(
 ) -> Result<(RTCPeerConnection, RTCPeerConnection, Arc<Mutex<Router>>)> {
     // Create a root router

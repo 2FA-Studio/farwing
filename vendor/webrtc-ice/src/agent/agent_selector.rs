@@ -951,6 +951,7 @@ impl ControllingSelector for AgentInternal {
                 if !p.confirm_send_path(pending_request.timestamp.into_std()) {
                     return;
                 }
+                self.punch.note_response(&**local, &**remote);
                 p.state
                     .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
                 p.binding_request_count.store(0, Ordering::SeqCst);
@@ -1072,6 +1073,7 @@ impl ControlledSelector for AgentInternal {
                 if !p.confirm_send_path(pending_request.timestamp.into_std()) {
                     return;
                 }
+                self.punch.note_response(&**local, &**remote);
                 p.state
                     .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
                 p.binding_request_count.store(0, Ordering::SeqCst);

@@ -55,7 +55,7 @@ use crate::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use crate::ice_transport::ice_connection_state::RTCIceConnectionState;
 use crate::ice_transport::ice_gatherer::{
     OnGatheringCompleteHdlrFn, OnICEGathererStateChangeHdlrFn, OnLocalCandidateHdlrFn,
-    RTCIceGatherOptions, RTCIceGatherer,
+    RTCIceGatherer,
 };
 use crate::ice_transport::ice_gatherer_state::RTCIceGathererState;
 use crate::ice_transport::ice_gathering_state::RTCIceGatheringState;
@@ -223,7 +223,11 @@ impl RTCPeerConnection {
     /// If you wish to customize the set of available codecs or the set of
     /// active interceptors, create a MediaEngine and call api.new_peer_connection
     /// instead of this function.
-    pub(crate) async fn new(api: &API, mut configuration: RTCConfiguration) -> Result<Self> {
+    pub(crate) async fn new(
+        api: &API,
+        mut configuration: RTCConfiguration,
+        gatherer: Option<Arc<crate::ice_transport::ice_gatherer::RTCIceGatherer>>,
+    ) -> Result<Self> {
         RTCPeerConnection::init_configuration(&mut configuration)?;
 
         let (interceptor, stats_interceptor): (Arc<dyn Interceptor + Send + Sync>, _) = {
@@ -240,6 +244,7 @@ impl RTCPeerConnection {
             weak_interceptor,
             Arc::downgrade(&stats_interceptor),
             configuration,
+            gatherer,
         )
         .await?;
         let internal_rtcp_writer = Arc::clone(&internal) as Arc<dyn RTCPWriter + Send + Sync>;

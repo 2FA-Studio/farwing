@@ -171,6 +171,7 @@ pub(crate) struct UfragPwd {
 }
 
 pub struct AgentInternal {
+    pub(super) staged_punch: bool,
     pub(super) punch: Arc<super::punch::Coordinator>,
     pub(crate) ice_role_assigned: AtomicBool,
     io_cancel: CancellationToken,
@@ -273,6 +274,7 @@ impl AgentInternal {
 
         let ai = AgentInternal {
             punch: Arc::new(super::punch::Coordinator::default()),
+            staged_punch: config.staged_punch,
             ice_role_assigned: AtomicBool::new(false),
             io_cancel: CancellationToken::new(),
             io_tasks: TaskTracker::new(),

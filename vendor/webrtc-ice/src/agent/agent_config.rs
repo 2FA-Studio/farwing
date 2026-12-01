@@ -186,6 +186,7 @@ pub struct AgentConfig {
     /// failed-network regathering can surface new candidates without ending
     /// the current ICE session.
     pub continual_gathering: bool,
+    pub staged_punch: bool,
 }
 
 impl AgentConfig {

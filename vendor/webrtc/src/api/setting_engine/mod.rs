@@ -49,6 +49,7 @@ pub struct Candidates {
     pub vpn_preference: u32,
     pub presume_writable_when_fully_relayed: bool,
     pub continual_gathering: bool,
+    pub staged_punch: bool,
 }
 
 #[derive(Default, Clone)]
@@ -341,6 +342,10 @@ impl SettingEngine {
     /// publish candidates on the same ICE generation.
     pub fn set_continual_gathering(&mut self, enabled: bool) {
         self.candidates.continual_gathering = enabled;
+    }
+
+    pub fn set_staged_punch(&mut self, enabled: bool) {
+        self.candidates.staged_punch = enabled;
     }
 
     /// set_sdp_media_level_fingerprints configures the logic for dtls_transport Fingerprint insertion

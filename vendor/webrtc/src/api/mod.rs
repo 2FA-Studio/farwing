@@ -45,7 +45,24 @@ impl API {
         &self,
         configuration: RTCConfiguration,
     ) -> Result<RTCPeerConnection> {
-        RTCPeerConnection::new(self, configuration).await
+        RTCPeerConnection::new(self, configuration, None).await
+    }
+
+    /// Reuse the ICE gatherer created with this connection's settings and servers.
+    pub async fn new_peer_connection_with_gatherer(
+        &self,
+        configuration: RTCConfiguration,
+        gatherer: Arc<RTCIceGatherer>,
+    ) -> Result<RTCPeerConnection> {
+        RTCPeerConnection::new(self, configuration, Some(gatherer)).await
+    }
+
+    /// Create a gatherer using the same configuration as a PeerConnection.
+    pub fn new_peer_ice_gatherer(&self, configuration: &RTCConfiguration) -> Result<RTCIceGatherer> {
+        self.new_ice_gatherer(RTCIceGatherOptions {
+            ice_servers: configuration.get_ice_servers(),
+            ice_gather_policy: configuration.ice_transport_policy,
+        })
     }
 
     /// new_ice_gatherer creates a new ice gatherer.

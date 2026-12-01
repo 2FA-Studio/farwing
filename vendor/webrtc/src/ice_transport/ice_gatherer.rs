@@ -142,6 +142,7 @@ impl RTCIceGatherer {
                 .candidates
                 .presume_writable_when_fully_relayed,
             continual_gathering: self.setting_engine.candidates.continual_gathering,
+            staged_punch: self.setting_engine.candidates.staged_punch,
             //TODO: TCPMux:                 self.setting_engine.iceTCPMux,
             //TODO: ProxyDialer:            self.setting_engine.iceProxyDialer,
             ..Default::default()

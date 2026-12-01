@@ -1,7 +1,7 @@
 //! Host role of the authenticated online room; no second login or parallel room.
 use super::*;
 use crate::features::host::desktop;
-use crate::features::host::peer::Peer;
+use crate::features::host::peer::{IceSetup, Peer};
 use prost::Message as _;
 use std::sync::Arc;
 
@@ -501,6 +501,7 @@ impl Session {
                 let task = tokio::spawn(async move {
                     let preparation_started = std::time::Instant::now();
                     let result = async {
+                        let ice = IceSetup::prepare(servers, relay, self_hosted, preparation_started).await;
                         let mut display_ms = 0;
                         let mut media_ms = 0;
                         let (screen, config, negotiated, capabilities, deferred) = if audio_only
@@ -568,9 +569,8 @@ impl Session {
                             owner,
                             task_cancel,
                             displays.clone(),
-                            servers,
-                            relay,
-                            self_hosted,
+                            ice,
+                            preparation_started,
                             config,
                             options.control_screen_reports(),
                             negotiated,

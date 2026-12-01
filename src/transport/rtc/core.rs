@@ -10,7 +10,7 @@ use webrtc::{
         media_engine::MediaEngine,
         setting_engine::{SctpMaxMessageSize, SettingEngine},
     },
-    ice_transport::ice_server::RTCIceServer,
+    ice_transport::{ice_gatherer::RTCIceGatherer, ice_server::RTCIceServer},
     interceptor::registry::Registry,
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration, offer_answer_options::RTCOfferOptions,
@@ -24,6 +24,36 @@ pub(crate) struct ConnectionCore {
     pub control: UuKcpControl,
     runtime: tokio::runtime::Handle,
     cleanup_started: bool,
+}
+
+pub(crate) struct EarlyGatherer(Option<Arc<RTCIceGatherer>>);
+
+impl EarlyGatherer {
+    pub async fn start(
+        settings: SettingEngine,
+        configuration: &RTCConfiguration,
+        started: std::time::Instant,
+    ) -> Result<Self> {
+        let api = APIBuilder::new().with_setting_engine(settings).build();
+        let gatherer = Arc::new(api.new_peer_ice_gatherer(configuration)?);
+        gatherer.on_state_change(Box::new(move |state| {
+            tracing::info!(?state, elapsed_ms = started.elapsed().as_millis(), "host ICE gathering state");
+            Box::pin(async {})
+        }));
+        let owner = Self(Some(gatherer.clone()));
+        gatherer.gather().await.context("start early ICE gathering")?;
+        Ok(owner)
+    }
+}
+
+impl Drop for EarlyGatherer {
+    fn drop(&mut self) {
+        if let Some(gatherer) = self.0.take() {
+            tokio::spawn(async move {
+                let _ = gatherer.close().await;
+            });
+        }
+    }
 }
 
 impl ConnectionCore {
@@ -50,14 +80,33 @@ impl ConnectionCore {
         settings: SettingEngine,
         configuration: RTCConfiguration,
     ) -> Result<Self> {
-        let connection = APIBuilder::new()
+        Self::new_with_gatherer(media, registry, settings, configuration, None).await
+    }
+
+    pub async fn new_with_gatherer(
+        media: MediaEngine,
+        registry: Registry,
+        settings: SettingEngine,
+        configuration: RTCConfiguration,
+        early: Option<EarlyGatherer>,
+    ) -> Result<Self> {
+        let api = APIBuilder::new()
             .with_media_engine(media)
             .with_interceptor_registry(registry)
             .with_setting_engine(settings)
-            .build()
-            .new_peer_connection(configuration)
-            .await
-            .context("create native peer connection")?;
+            .build();
+        let connection = match early {
+            Some(mut early) => {
+                let gatherer = early.0.as_ref().context("missing early ICE gatherer")?;
+                let connection = api
+                    .new_peer_connection_with_gatherer(configuration, gatherer.clone())
+                    .await
+                    .context("create native peer connection with early ICE gatherer")?;
+                early.0.take();
+                connection
+            }
+            None => api.new_peer_connection(configuration).await.context("create native peer connection")?,
+        };
         Ok(Self {
             connection: Arc::new(connection),
             control: UuKcpControl::default(),

@@ -3,6 +3,7 @@ use super::{VideoConfig, capture, encoder, format};
 use crate::features::stream_control::publisher;
 use crate::protocol::capability::DeviceCapability;
 use anyhow::{Context, Result, ensure};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -13,7 +14,12 @@ pub(crate) struct Capabilities {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(tokio::sync::Mutex<Option<Arc<Capabilities>>>);
+pub(super) struct Cache(tokio::sync::Mutex<VecDeque<CachedProbe>>);
+
+struct CachedProbe {
+    capabilities: Arc<Capabilities>,
+    gpu_compatibility: Option<bool>,
+}
 
 fn same_probe_source(a: &capture::Screen, b: &capture::Screen) -> bool {
     // Placement, label, protocol ID, DPI and display refresh rate do not change
@@ -28,7 +34,7 @@ fn same_probe_source(a: &capture::Screen, b: &capture::Screen) -> bool {
 }
 impl Cache {
     pub fn snapshot(&self) -> Option<Arc<Capabilities>> {
-        self.0.try_lock().ok()?.clone()
+        Some(self.0.try_lock().ok()?.front()?.capabilities.clone())
     }
     pub async fn prepare(
         &self,
@@ -40,28 +46,45 @@ impl Cache {
         ensure!(active(), "媒体准备已取消");
         let adapters = tokio::task::spawn_blocking(capture::encoding_adapters).await??;
         ensure!(active(), "媒体准备已取消");
-        if let Some(capabilities) = cached.as_ref()
-            && same_probe_source(&capabilities.screen, &screen)
-            && capabilities.adapters == adapters
-        {
+        if let Some(index) = cached.iter().position(|entry| {
+            entry.gpu_compatibility == Some(gpu_compatibility)
+                && same_probe_source(&entry.capabilities.screen, &screen)
+                && entry.capabilities.adapters == adapters
+        }) {
+            let entry = cached.remove(index).expect("probe cache index exists");
             let capabilities = Arc::new(Capabilities {
                 screen,
-                codecs: capabilities.codecs.clone(),
+                codecs: entry.capabilities.codecs.clone(),
                 adapters,
             });
-            *cached = Some(capabilities.clone());
+            cached.push_front(CachedProbe {
+                capabilities: capabilities.clone(),
+                gpu_compatibility: Some(gpu_compatibility),
+            });
             tracing::info!("host media capabilities reused");
             return Ok(capabilities);
         }
         let capabilities = Arc::new(probe(screen, adapters, gpu_compatibility, active).await?);
-        *cached = Some(capabilities.clone());
+        cached.retain(|entry| entry.capabilities.adapters == capabilities.adapters);
+        cached.push_front(CachedProbe {
+            capabilities: capabilities.clone(),
+            gpu_compatibility: Some(gpu_compatibility),
+        });
+        cached.truncate(4);
         Ok(capabilities)
     }
     pub async fn replace(&self, value: Option<Capabilities>) {
-        *self.0.lock().await = value.map(Arc::new);
+        let mut cached = self.0.lock().await;
+        cached.clear();
+        if let Some(capabilities) = value {
+            cached.push_front(CachedProbe {
+                capabilities: Arc::new(capabilities),
+                gpu_compatibility: None,
+            });
+        }
     }
     pub async fn invalidate(&self) {
-        self.0.lock().await.take();
+        self.0.lock().await.clear();
     }
 }
 
